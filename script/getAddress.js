@@ -25,6 +25,9 @@ const getAddressFromFactoryContract = async (SafeHodlFactory) => {
             .getAddress(process.env.SECP256R1_VERIFIER, publicKey, SALT)
             .call();
         console.log({ safeHodlAddress });
+        console.log("account.address: ",account.address)
+        const nonce = await web3.eth.getTransactionCount(account.address);
+        console.log({ nonce });
     } catch (error) {
         console.error("Error in getAddressFromFactoryContract:", error);
     }
@@ -70,7 +73,7 @@ async function main() {
     const SafeHodlFactory = new web3.eth.Contract(SafeHodlFactoryABI.abi, process.env.SAFEHODL_FACTORY);
 
     try {
-        const accountFacet = await SafeHodlFactory.methods.accountFacet().call();
+        // const accountFacet = await SafeHodlFactory.methods.accountFacet().call();
         // console.log("Account Facet Address:", accountFacet);
 
         await getAddressFromFactoryContract(SafeHodlFactory);
