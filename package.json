@@ -3,7 +3,10 @@
   "version": "1.0.0",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "hardhat test test/SafeHodl.e2e.test.js --network hardhat",
+    "gas": "hardhat test test/gas.report.js --network hardhat",
+    "test:precompile": "RIP7212=1 hardhat test test/SafeHodl.e2e.test.js --network hardhat",
+    "gas:precompile": "RIP7212=1 hardhat test test/gas.report.js --network hardhat"
   },
   "author": "",
   "license": "ISC",
@@ -15,6 +18,7 @@
   "dependencies": {
     "@account-abstraction/contracts": "^0.6.0",
     "@openzeppelin/contracts": "^4.9.6",
+    "@openzeppelin/contracts-v5": "npm:@openzeppelin/contracts@5.4.0",
     "dotenv": "^16.4.5",
     "web3": "^4.16.0"
   }

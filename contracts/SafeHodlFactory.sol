@@ -46,12 +46,8 @@ contract SafeHodlFactory is ISafeHodlFactory {
         bytes calldata _owner,
         uint256 _salt
     ) external override returns (SafeHodl safeHodl) {
-        address addr = getAddress(_verificationFacet, _owner, _salt);
-        uint codeSize = addr.code.length;
-        if (codeSize > 0) {
-            return SafeHodl(payable(addr));
-        }
-        safeHodl = new SafeHodl{salt: bytes32(_salt)}(
+        // Gas: build and hash the init code once (previously built twice: in getAddress and in `new`).
+        bytes memory bytecode = getBytecode(
             accountFacet,
             _verificationFacet,
             entryPoint,
@@ -59,7 +55,28 @@ contract SafeHodlFactory is ISafeHodlFactory {
             defaultFallback,
             _owner
         );
-        emit SafeHodlDeployed(address(safeHodl));
+        address addr = _computeAddress(_salt, keccak256(bytecode));
+        if (addr.code.length > 0) {
+            return SafeHodl(payable(addr));
+        }
+        address deployed;
+        /// @solidity memory-safe-assembly
+        assembly {
+            deployed := create2(0, add(bytecode, 0x20), mload(bytecode), _salt)
+            // bubble up the constructor's revert reason, same as `new`
+            if iszero(deployed) {
+                returndatacopy(0, 0, returndatasize())
+                revert(0, returndatasize())
+            }
+        }
+        safeHodl = SafeHodl(payable(deployed));
+        emit SafeHodlDeployed(deployed);
+    }
+
+    function _computeAddress(uint256 _salt, bytes32 _bytecodeHash) internal view returns (address) {
+        return address(uint160(uint256(keccak256(
+            abi.encodePacked(bytes1(0xff), address(this), _salt, _bytecodeHash)
+        ))));
     }
 
     /**
@@ -82,15 +99,7 @@ contract SafeHodlFactory is ISafeHodlFactory {
             defaultFallback,
             _owner
         );
-        bytes32 hash = keccak256(
-            abi.encodePacked(
-                bytes1(0xff),
-                address(this),
-                _salt,
-                keccak256(bytecode)
-            )
-        );
-        safeHodlAddress = address(uint160(uint256(hash)));
+        safeHodlAddress = _computeAddress(_salt, keccak256(bytecode));
     }
 
     /**

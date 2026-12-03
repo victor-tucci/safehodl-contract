@@ -5,8 +5,9 @@ import {UserOperation} from "@account-abstraction/contracts/interfaces/UserOpera
 import {LibAppStorage} from "../../../libraries/LibAppStorage.sol";
 import {LibLoupe} from "../../../libraries/LibLoupe.sol";
 import {LibFacetStorage, Secp256r1VerificationStorage} from "../../../libraries/LibFacetStorage.sol";
-import {Base64} from "@openzeppelin/contracts/utils/Base64.sol";
-import {LibSecp256r1} from "./utils/LibSecp256r1.sol";
+// OpenZeppelin v5 P256: uses the RIP-7212 / EIP-7951 precompile at 0x100 when the chain has it (~3.5k-7k gas)
+// and falls back to an optimised Solidity implementation otherwise (~60k cheaper than the previous LibSecp256r1).
+import {P256} from "@openzeppelin/contracts-v5/utils/cryptography/P256.sol";
 import {IERC1271} from "../../../interfaceMain/ERC/IERC1271.sol";
 import {IVerificationFacet} from "../../interfacesAccount/IVerificationFacet.sol";
 
@@ -18,6 +19,12 @@ import {IVerificationFacet} from "../../interfacesAccount/IVerificationFacet.sol
  */
 contract Secp256r1VerificationFacet is IVerificationFacet, IERC1271 {
     error Secp256r1VerificationFacet__InvalidSignerLength();
+
+    /// @dev secp256r1 group order and N/2, used to normalise high-s signatures.
+    ///      WebAuthn authenticators do not normalise s, and P256.verify rejects s > N/2.
+    uint256 private constant P256_N =
+        0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551;
+    uint256 private constant P256_N_DIV_2 = P256_N / 2;
     address public immutable self;
 
     /**
@@ -170,41 +177,49 @@ contract Secp256r1VerificationFacet is IVerificationFacet, IERC1271 {
             string memory clientDataJSONPre,
             string memory clientDataJSONPost
         ) = abi.decode(_signature, (uint256, uint256, bytes, string, string));
-        bytes32 clientHash;
-        {
-            string memory opHashBase64 = Base64.encode(bytes.concat(_hash));
-            bytes memory strBytes = bytes(opHashBase64);
-            bytes memory tempResult = new bytes(strBytes.length);
-            uint256 resultLength = 0;
 
-            for (uint256 i = 0; i < strBytes.length; i++) {
-                if (strBytes[i] == "+") {
-                    tempResult[resultLength] = "-";
-                } else if (strBytes[i] == "/") {
-                    tempResult[resultLength] = "_";
-                } else if (strBytes[i] == "=") {
-                    continue; // Skip `=`, effectively removing it
-                } else {
-                    tempResult[resultLength] = strBytes[i];
-                }
-                resultLength++;
-            }
-
-            // Create the final result with the exact length
-            bytes memory finalResult = new bytes(resultLength);
-            for (uint256 j = 0; j < resultLength; j++) {
-                finalResult[j] = tempResult[j];
-            }
-            opHashBase64 = string(finalResult);
-            
-            string memory clientDataJSON = string.concat(
-                clientDataJSONPre,
-                opHashBase64,
-                clientDataJSONPost
-            );
-            clientHash = sha256(bytes(clientDataJSON));
-        }
+        bytes32 clientHash = sha256(
+            bytes.concat(
+                bytes(clientDataJSONPre),
+                _base64Url32(_hash),
+                bytes(clientDataJSONPost)
+            )
+        );
         bytes32 sigHash = sha256(bytes.concat(authenticatorData, clientHash));
-        return LibSecp256r1.Verify(q, rValue, sValue, uint256(sigHash));
+
+        // (r, s) and (r, N - s) are equally valid ECDSA signatures; normalise to low-s.
+        if (sValue > P256_N_DIV_2) sValue = P256_N - sValue;
+
+        return P256.verify(sigHash, bytes32(rValue), bytes32(sValue), bytes32(q[0]), bytes32(q[1]));
+    }
+
+    /**
+     * @dev Base64url-encodes a 32-byte value without padding (43 chars), as used in the
+     *      WebAuthn clientDataJSON challenge. Replaces Base64.encode + character replacement loops.
+     */
+    function _base64Url32(bytes32 data) internal pure returns (bytes memory result) {
+        bytes memory table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        result = new bytes(43);
+        /// @solidity memory-safe-assembly
+        assembly {
+            // mload(add(tablePtr, i)) has table[i] as its lowest byte
+            let tablePtr := add(table, 1)
+            let out := add(result, 32)
+            // 10 full groups of 3 bytes -> 40 chars
+            for { let shift := 232 } 1 { shift := sub(shift, 24) } {
+                let input := and(shr(shift, data), 0xffffff)
+                mstore8(out, mload(add(tablePtr, and(shr(18, input), 0x3f))))
+                mstore8(add(out, 1), mload(add(tablePtr, and(shr(12, input), 0x3f))))
+                mstore8(add(out, 2), mload(add(tablePtr, and(shr(6, input), 0x3f))))
+                mstore8(add(out, 3), mload(add(tablePtr, and(input, 0x3f))))
+                out := add(out, 4)
+                if eq(shift, 16) { break }
+            }
+            // last 2 bytes -> 3 chars (no padding)
+            let last := shl(8, and(data, 0xffff))
+            mstore8(out, mload(add(tablePtr, and(shr(18, last), 0x3f))))
+            mstore8(add(out, 1), mload(add(tablePtr, and(shr(12, last), 0x3f))))
+            mstore8(add(out, 2), mload(add(tablePtr, and(shr(6, last), 0x3f))))
+        }
     }
 }

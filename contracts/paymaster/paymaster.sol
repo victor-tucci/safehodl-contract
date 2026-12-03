@@ -116,14 +116,39 @@ contract SafeHodlPaymaster is BasePaymaster {
     }
 
     /**
-     * Verify our external signer signed this request and decode paymasterData
-     * paymasterData contains the following:
-     * token address length 20
-     * signature length 64 or 65
+     * @notice Converts a native gas cost into the token amount charged to the user
+     * @param nativeCost Cost in native coin (wei)
+     * @param exchangeRate Tokens per 1e18 wei, as signed by the paymaster signer
+     * @param fee Flat fee in tokens (only applied in GAS_AND_FEE mode)
+     * @param mode Sponsoring mode
+     */
+    function _tokenCost(uint256 nativeCost, uint256 exchangeRate, uint256 fee, SponsoringMode mode)
+    internal pure returns (uint256 cost) {
+        cost = (nativeCost * exchangeRate) / 1e18;
+        if (mode == SponsoringMode.GAS_AND_FEE) cost += fee;
+    }
+
+    /**
+     * Verify our external signer signed this request and decode paymasterData.
+     * paymasterAndData layout:
+     *   [0:20]    paymaster address
+     *   [20:40]   token address
+     *   [40:41]   sponsoring mode
+     *   [41:47]   validUntil
+     *   [47:79]   fee
+     *   [79:111]  exchangeRate
+     *   [111:]    signature (64 or 65 bytes)
+     *
+     * For GAS_AND_FEE / GAS_ONLY the worst-case token cost is pulled from the account here,
+     * during validation, and the unused part is refunded in postOp. This guarantees the paymaster
+     * is paid even if the user's execution reverts or revokes/spends the allowance.
+     * Requirements: the account must have approved this paymaster BEFORE the UserOp (an approve
+     * made inside the same UserOp's execution runs too late), and this paymaster must be staked
+     * in the EntryPoint (ERC-7562: it touches token storage during validation).
      */
     function _validatePaymasterUserOp(UserOperation calldata userOp, bytes32 userOpHash, uint256 maxCost)
     internal virtual override returns (bytes memory context, uint256 validationData){
-        (userOpHash, maxCost);
+        (userOpHash);
 
         PaymasterData memory paymasterData = parsePaymasterAndData(userOp.paymasterAndData);
         require(paymasterData.signature.length == 64 || paymasterData.signature.length == 65, "CP01: invalid signature length in paymasterAndData");
@@ -133,42 +158,81 @@ contract SafeHodlPaymaster is BasePaymaster {
             return ("", _packValidationData(true, paymasterData.validUntil, 0));
         }
 
-        address account = userOp.getSender();
-        bytes memory _context = abi.encode(
-            account,
-            paymasterData.token,
-            paymasterData.mode,
-            paymasterData.fee,
-            paymasterData.exchangeRate,
-            userOp.maxFeePerGas,
-            userOp.maxPriorityFeePerGas
-        );
+        bytes memory _context = _preChargeAndBuildContext(userOp, paymasterData, maxCost);
 
         return (_context, _packValidationData(false, paymasterData.validUntil, 0));
     }
 
     /**
-     * Perform the post-operation to charge the sender for the gas.
+     * @dev Pulls the worst-case token cost from the account (unless FREE) and builds the postOp context.
+     *      Split out of _validatePaymasterUserOp to avoid stack-too-deep.
+     */
+    function _preChargeAndBuildContext(
+        UserOperation calldata userOp,
+        PaymasterData memory paymasterData,
+        uint256 maxCost
+    ) internal returns (bytes memory) {
+        // Gas: FREE ops need no settlement. An empty context makes the EntryPoint skip postOp entirely.
+        if (paymasterData.mode == SponsoringMode.FREE) return "";
+
+        address account = userOp.getSender();
+
+        // Worst case: full prefund + postOp overhead at maxFeePerGas.
+        uint256 preCharge = _tokenCost(
+            maxCost + COST_OF_POST * userOp.maxFeePerGas,
+            paymasterData.exchangeRate,
+            paymasterData.fee,
+            paymasterData.mode
+        );
+        paymasterData.token.safeTransferFrom(account, address(this), preCharge);
+
+        // Gas: resolve the effective gas price here (same tx, same block.basefee as postOp)
+        // so the context carries one word instead of two.
+        uint256 maxFeePerGas = userOp.maxFeePerGas;
+        uint256 maxPriorityFeePerGas = userOp.maxPriorityFeePerGas;
+        uint256 gasPrice = maxFeePerGas == maxPriorityFeePerGas
+            ? maxFeePerGas
+            : Math.min(maxFeePerGas, maxPriorityFeePerGas + block.basefee);
+
+        return abi.encode(
+            account,
+            paymasterData.token,
+            paymasterData.mode,
+            paymasterData.fee,
+            paymasterData.exchangeRate,
+            preCharge,
+            gasPrice
+        );
+    }
+
+    /**
+     * Settle the actual cost against the pre-charge and refund the difference.
+     * Only called for GAS_AND_FEE / GAS_ONLY (FREE returns an empty context).
      */
     function _postOp(PostOpMode mode, bytes calldata context, uint256 actualGasCost) internal override {
+        (
+            address account,
+            IERC20Metadata token,
+            SponsoringMode sponsoringMode,
+            uint256 fee,
+            uint256 exchangeRate,
+            uint256 preCharge,
+            uint256 gasPrice
+        ) = abi.decode(context, (address, IERC20Metadata, SponsoringMode, uint256, uint256, uint256, uint256));
 
-        (address account, IERC20Metadata token, SponsoringMode sponsoringMode, uint256 fee, uint256 exchangeRate, uint256 maxFeePerGas, uint256 maxPriorityFeePerGas)
-            = abi.decode(context, (address, IERC20Metadata, SponsoringMode, uint256, uint256, uint256, uint256));
-        if (sponsoringMode == SponsoringMode.FREE) return;
-        uint256 gasPricePostOp;
-        if (maxFeePerGas == maxPriorityFeePerGas) {
-            gasPricePostOp = maxFeePerGas;
-        } else {
-            gasPricePostOp = Math.min(maxFeePerGas, maxPriorityFeePerGas + block.basefee);
-        }
-        //
-        uint256 actualTokenCost = ((actualGasCost + (COST_OF_POST * gasPricePostOp)) * exchangeRate) / 1e18;
-        if (sponsoringMode == SponsoringMode.GAS_AND_FEE){
-            actualTokenCost = actualTokenCost + fee;
-        }
+        uint256 actualTokenCost = Math.min(
+            _tokenCost(actualGasCost + COST_OF_POST * gasPrice, exchangeRate, fee, sponsoringMode),
+            preCharge
+        );
+
+        // If the first postOp call reverted (e.g. the refund transfer failed), keep the full
+        // pre-charge rather than reverting again, which would fail the whole bundle.
         if (mode != PostOpMode.postOpReverted) {
-            token.safeTransferFrom(account, address(this), actualTokenCost);
-            emit UserOperationSponsored(account, address(token), actualTokenCost);
+            uint256 refund = preCharge - actualTokenCost;
+            if (refund > 0) token.safeTransfer(account, refund);
+        } else {
+            actualTokenCost = preCharge;
         }
+        emit UserOperationSponsored(account, address(token), actualTokenCost);
     }
 }

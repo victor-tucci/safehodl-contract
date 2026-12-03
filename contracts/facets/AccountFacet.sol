@@ -33,8 +33,12 @@ contract AccountFacet is IAccountFacet, SafeHodlStorage, BaseAccount {
     /**
      * @notice This constructor ensures that this contract can only be used as singleton for Proxy contracts
      */
+    /// @dev Address of this AccountFacet singleton. Immutable, so it stays correct under delegatecall.
+    address private immutable _self;
+
     constructor() {
         LibAppStorage.enforceAccountInitialize();
+        _self = address(this);
     }
 
     /**
@@ -90,7 +94,7 @@ contract AccountFacet is IAccountFacet, SafeHodlStorage, BaseAccount {
     }
 
     function _cutDiamondAccountFacet(address _verificationFacet) internal {
-        IDiamondCut.FacetCut[] memory cut = new IDiamondCut.FacetCut[](1);
+        IDiamondCut.FacetCut[] memory cut = new IDiamondCut.FacetCut[](2);
 
         bytes4 ownerVerificationFuncSelector = IVerificationFacet(
             _verificationFacet
@@ -104,6 +108,22 @@ contract AccountFacet is IAccountFacet, SafeHodlStorage, BaseAccount {
             facetAddress: _verificationFacet,
             action: IDiamondCut.FacetCutAction.Add,
             functionSelectors: verificationFunctionSelectors
+        });
+
+        // Register the hot-path ERC-4337 selectors directly on the wallet.
+        // validateUserOp: otherwise routed through DefaultFallbackHandler.facetAddress(), an external
+        //   storage read during validation that ERC-7562 forbids for unstaked accounts.
+        // execute/executeBatch: saves the cold external lookup (~5k gas) on every UserOp.
+        // entryPoint/getNonce/withdrawDepositTo stay on the DefaultFallbackHandler: they are not on the
+        //   validation path, so storing them per wallet (~22k gas each at deploy) isn't worth it.
+        bytes4[] memory accountFunctionSelectors = new bytes4[](3);
+        accountFunctionSelectors[0] = BaseAccount.validateUserOp.selector;
+        accountFunctionSelectors[1] = IAccountFacet.execute.selector;
+        accountFunctionSelectors[2] = IAccountFacet.executeBatch.selector;
+        cut[1] = IDiamondCut.FacetCut({
+            facetAddress: _self,
+            action: IDiamondCut.FacetCutAction.Add,
+            functionSelectors: accountFunctionSelectors
         });
 
         LibDiamond.diamondCut(cut, address(0), "");
@@ -158,11 +178,15 @@ contract AccountFacet is IAccountFacet, SafeHodlStorage, BaseAccount {
         if (facet == address(0))
             revert AccountFacet__NonExistentVerificationFacet();
 
-        // Make function call to VerificationFacet
-        bytes memory validateCall = abi.encodeWithSelector(
+        // Make function call to VerificationFacet.
+        // Gas: instead of re-ABI-encoding the whole UserOperation, reuse validateUserOp's calldata
+        // (UserOperation, bytes32 userOpHash, uint256 missingAccountFunds) with the selector swapped.
+        // It decodes as (UserOperation, bytes32): the struct offset is followed and the trailing word
+        // is ignored. Only valid because this is only reached from validateUserOp.
+        (_userOp);
+        bytes memory validateCall = bytes.concat(
             s.validateOwnerSignatureSelector,
-            _userOp,
-            _userOpHash
+            msg.data[4:]
         );
         (bool success, bytes memory result) = facet.delegatecall(validateCall);
         if (!success) revert AccountFacet__CallNotSuccessful();
@@ -182,14 +206,16 @@ contract AccountFacet is IAccountFacet, SafeHodlStorage, BaseAccount {
     function _call(
         address _target,
         uint256 _value,
-        bytes memory _data
+        bytes calldata _data
     ) internal {
-        (bool success, bytes memory result) = _target.call{value: _value}(
-            _data
-        );
-        if (!success) {
-            assembly {
-                revert(add(result, 32), mload(result))
+        // Gas: copy calldata straight into memory and only copy return data when bubbling a revert.
+        /// @solidity memory-safe-assembly
+        assembly {
+            let ptr := mload(0x40)
+            calldatacopy(ptr, _data.offset, _data.length)
+            if iszero(call(gas(), _target, _value, ptr, _data.length, 0, 0)) {
+                returndatacopy(ptr, 0, returndatasize())
+                revert(ptr, returndatasize())
             }
         }
     }
