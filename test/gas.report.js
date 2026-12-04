@@ -70,7 +70,7 @@ describe("Gas report", function () {
     async function op(callData, { mode = null, initCode = "0x", fee = 0n } = {}) {
       const o = { sender: wallet, nonce: await entryPoint.getNonce(wallet, 0), initCode, callData, ...GAS, paymasterAndData: "0x", signature: "0x" };
       if (mode !== null) {
-        const pd = { token: token.target, mode, validUntil: 0, fee, exchangeRate: RATE, signature: "0x" };
+        const pd = { token: token.target, mode, validUntil: 0, fee, exchangeRate: RATE, postpaid: false, signature: "0x" };
         const s = await pmSigner.signMessage(ethers.getBytes(await paymaster.getHash(o, pd)));
         o.paymasterAndData = ethers.solidityPacked(["address", "address", "uint8", "uint48", "uint256", "uint256", "bytes"], [paymaster.target, token.target, mode, 0, fee, RATE, s]);
       }

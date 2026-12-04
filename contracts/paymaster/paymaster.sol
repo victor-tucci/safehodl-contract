@@ -186,14 +186,9 @@ contract SafeHodlPaymaster is BasePaymaster {
         );
         paymasterData.token.safeTransferFrom(account, address(this), preCharge);
 
-        // Gas: resolve the effective gas price here (same tx, same block.basefee as postOp)
-        // so the context carries one word instead of two.
-        uint256 maxFeePerGas = userOp.maxFeePerGas;
-        uint256 maxPriorityFeePerGas = userOp.maxPriorityFeePerGas;
-        uint256 gasPrice = maxFeePerGas == maxPriorityFeePerGas
-            ? maxFeePerGas
-            : Math.min(maxFeePerGas, maxPriorityFeePerGas + block.basefee);
-
+        // Gas: the effective gas price is resolved in postOp, NOT here. Reading block.basefee
+        // during validation is a forbidden opcode under ERC-7562 (OP-011), so bundlers would
+        // reject any op whose maxFeePerGas != maxPriorityFeePerGas.
         return abi.encode(
             account,
             paymasterData.token,
@@ -201,7 +196,32 @@ contract SafeHodlPaymaster is BasePaymaster {
             paymasterData.fee,
             paymasterData.exchangeRate,
             preCharge,
-            gasPrice
+            userOp.maxFeePerGas,
+            userOp.maxPriorityFeePerGas
+        );
+    }
+
+    /**
+     * @dev Effective gas price of the op (same formula as UserOperationLib.gasPrice).
+     *      Only called from postOp (execution phase), where BASEFEE is allowed.
+     */
+    function _effectiveGasPrice(uint256 maxFeePerGas, uint256 maxPriorityFeePerGas) internal view returns (uint256) {
+        if (maxFeePerGas == maxPriorityFeePerGas) return maxFeePerGas;
+        return Math.min(maxFeePerGas, maxPriorityFeePerGas + block.basefee);
+    }
+
+    /**
+     * @dev Token amount owed for the actual gas used, capped at the pre-charge.
+     *      Split out of _postOp to avoid stack-too-deep.
+     */
+    function _actualTokenCost(bytes calldata context, uint256 actualGasCost) internal view returns (uint256) {
+        (, , SponsoringMode sponsoringMode, uint256 fee, uint256 exchangeRate, uint256 preCharge,
+            uint256 maxFeePerGas, uint256 maxPriorityFeePerGas) =
+            abi.decode(context, (address, IERC20Metadata, SponsoringMode, uint256, uint256, uint256, uint256, uint256));
+        uint256 gasPrice = _effectiveGasPrice(maxFeePerGas, maxPriorityFeePerGas);
+        return Math.min(
+            _tokenCost(actualGasCost + COST_OF_POST * gasPrice, exchangeRate, fee, sponsoringMode),
+            preCharge
         );
     }
 
@@ -210,20 +230,10 @@ contract SafeHodlPaymaster is BasePaymaster {
      * Only called for GAS_AND_FEE / GAS_ONLY (FREE returns an empty context).
      */
     function _postOp(PostOpMode mode, bytes calldata context, uint256 actualGasCost) internal override {
-        (
-            address account,
-            IERC20Metadata token,
-            SponsoringMode sponsoringMode,
-            uint256 fee,
-            uint256 exchangeRate,
-            uint256 preCharge,
-            uint256 gasPrice
-        ) = abi.decode(context, (address, IERC20Metadata, SponsoringMode, uint256, uint256, uint256, uint256));
+        (address account, IERC20Metadata token, , , , uint256 preCharge) =
+            abi.decode(context, (address, IERC20Metadata, SponsoringMode, uint256, uint256, uint256));
 
-        uint256 actualTokenCost = Math.min(
-            _tokenCost(actualGasCost + COST_OF_POST * gasPrice, exchangeRate, fee, sponsoringMode),
-            preCharge
-        );
+        uint256 actualTokenCost = _actualTokenCost(context, actualGasCost);
 
         // If the first postOp call reverted (e.g. the refund transfer failed), keep the full
         // pre-charge rather than reverting again, which would fail the whole bundle.

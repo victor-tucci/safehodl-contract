@@ -99,7 +99,12 @@ describe("SafeHodl + SafeHodlPaymaster (ERC-4337 v0.6)", function () {
 
   const execute = (to, data) => accountIface.encodeFunctionData("execute", [to, 0, data, ethers.ZeroAddress, "0x"]);
 
-  async function buildOp(callData, mode, { initCode = "0x", fee = 0n, signWith = null } = {}) {
+  // execute(dest, 0, data) and then approve the paymaster in the same op (execute's approveToken/approveFunc)
+  const executeWithApprove = (to, data) => accountIface.encodeFunctionData("execute", [
+    to, 0, data, token.target, erc20Iface.encodeFunctionData("approve", [paymaster.target, ethers.MaxUint256]),
+  ]);
+
+  async function buildOp(callData, mode, { initCode = "0x", fee = 0n, signWith = null, postpaid = false } = {}) {
     const op = {
       sender: wallet,
       nonce: await entryPoint.getNonce(wallet, 0),
@@ -109,12 +114,12 @@ describe("SafeHodl + SafeHodlPaymaster (ERC-4337 v0.6)", function () {
       paymasterAndData: "0x",
       signature: "0x",
     };
-    const pmData = { token: token.target, mode, validUntil: 0, fee, exchangeRate: RATE, signature: "0x" };
+    const pmData = { token: token.target, mode, validUntil: 0, fee, exchangeRate: RATE, postpaid, signature: "0x" };
     const pmHash = await paymaster.getHash(op, pmData);
     const pmSig = await pmSigner.signMessage(ethers.getBytes(pmHash));
     op.paymasterAndData = ethers.solidityPacked(
       ["address", "address", "uint8", "uint48", "uint256", "uint256", "bytes"],
-      [paymaster.target, token.target, mode, 0, fee, RATE, pmSig]
+      [paymaster.target, token.target, mode | (postpaid ? 0x80 : 0), 0, fee, RATE, pmSig]
     );
     op.signature = passkeySign(passkey, signWith ?? (await entryPoint.getUserOpHash(op)));
     return op;
@@ -192,6 +197,42 @@ describe("SafeHodl + SafeHodlPaymaster (ERC-4337 v0.6)", function () {
     const reason = await failedOpReason(entryPoint.connect(bundler).handleOps(
       [await buildOp(execute(token.target, "0x"), MODE.GAS_ONLY)], bundler.address, { gasLimit: 8000000 }));
     expect(reason).to.match(/AA33/);
+  });
+
+  it("POSTPAID: absorbs the gas (no bundle failure) when execution reverts and rolls back the approve", async function () {
+    expect(await token.allowance(wallet, paymaster.target)).to.equal(0n);
+    const walletBefore = await token.balanceOf(wallet);
+    const { result: ev, charged } = await chargedBy(async () =>
+      handle(await buildOp(executeWithApprove(reverter.target, reverter.interface.encodeFunctionData("boom")), MODE.GAS_ONLY, { postpaid: true })));
+    expect(ev.success).to.equal(false);
+    expect(charged).to.equal(0n);
+    expect(await token.balanceOf(wallet)).to.equal(walletBefore);
+    expect(await token.allowance(wallet, paymaster.target)).to.equal(0n);
+  });
+
+  it("POSTPAID: tx + approve in the same op, and the gas is paid in tokens in postOp", async function () {
+    expect(await token.allowance(wallet, paymaster.target)).to.equal(0n);
+    const amount = ethers.parseEther("1");
+    const walletBefore = await token.balanceOf(wallet);
+    const { result: ev, charged } = await chargedBy(async () =>
+      handle(await buildOp(executeWithApprove(token.target, erc20Iface.encodeFunctionData("transfer", ["0x000000000000000000000000000000000000dEaD", amount])), MODE.GAS_ONLY, { postpaid: true })));
+    expect(ev.success).to.equal(true);
+    expect(charged).to.be.gt(0n);
+    expect(walletBefore - (await token.balanceOf(wallet))).to.equal(charged + amount);
+    expect(await token.allowance(wallet, paymaster.target)).to.equal(ethers.MaxUint256); // infinite approvals are not decreased
+
+    // revoke again for the following tests
+    await handle(await buildOp(execute(token.target, erc20Iface.encodeFunctionData("approve", [paymaster.target, 0])), MODE.FREE));
+  });
+
+  it("POSTPAID: rejects in validation when the token balance can't cover the worst case (AA33)", async function () {
+    const poor = new ethers.Wallet(ethers.hexlify(ethers.randomBytes(32))); // unrelated: we drain the wallet instead
+    const bal = await token.balanceOf(wallet);
+    await handle(await buildOp(execute(token.target, erc20Iface.encodeFunctionData("transfer", [poor.address, bal])), MODE.FREE));
+    const reason = await failedOpReason(entryPoint.connect(bundler).handleOps(
+      [await buildOp(executeWithApprove(token.target, "0x"), MODE.GAS_ONLY, { postpaid: true })], bundler.address, { gasLimit: 8000000 }));
+    expect(reason).to.match(/AA33/);
+    await token.mint(wallet, ethers.parseEther("1000"));
   });
 
   it("GAS_AND_FEE charges gas + fee and refunds the unused pre-charge", async function () {

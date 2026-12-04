@@ -1,9 +1,27 @@
 const hre = require("hardhat");
-const axios = require("axios");
 const fs = require('fs');
 require("dotenv").config();
 
 const PAYMASTER_ADDRESS = process.env.PAYMASTER; // safeHodlpaymaster
+const PAYMASTER_TOKEN = process.env.PAYMASTER_TOKEN || "0x405774B2f20202599BDEC69c4002614125Eac4C9"; // default: Beldex token on BSC testnet
+
+// ---------- Paymaster settings ----------
+// USE_PAYMASTER=1        -> gas is paid by SafeHodlPaymaster instead of the wallet's BNB
+// PAYMASTER_TOKEN        -> ERC20 the user pays gas with (ignored in FREE mode)
+// PAYMASTER_MODE         -> 0 = GAS_AND_FEE, 1 = GAS_ONLY, 2 = FREE (default 1)
+// PAYMASTER_FEE          -> flat fee in token units (wei of the token), only for GAS_AND_FEE (default 0)
+// PAYMASTER_RATE         -> token units per 1 BNB, e.g. "600" for 600 tokens/BNB (scaled by token decimals)
+// APPROVE_PAYMASTER=1    -> build an op that only approves the paymaster to pull PAYMASTER_TOKEN (sponsored FREE)
+// WITH_APPROVE=1         -> do the normal transaction AND approve the paymaster in the same op
+//                           (via execute's approveToken/approveFunc). Pay this op with the wallet's BNB
+//                           (no USE_PAYMASTER) or sponsor it with USE_PAYMASTER=1 PAYMASTER_MODE=2 (FREE).
+// The hardhat signer (PRIVATE_KEY) must be the paymaster owner: it signs paymasterAndData.
+const USE_PAYMASTER = process.env.USE_PAYMASTER === "1" || process.env.APPROVE_PAYMASTER === "1";
+const APPROVE_PAYMASTER = process.env.APPROVE_PAYMASTER === "1";
+const WITH_APPROVE = process.env.WITH_APPROVE === "1";
+const MODE = { GAS_AND_FEE: 0, GAS_ONLY: 1, FREE: 2 };
+const ZERO = "0x0000000000000000000000000000000000000000";
+const toHex = (v) => "0x" + BigInt(v).toString(16);
 
 const second_address = "0xA69B64b4663ea5025549E8d7B90f167D6F0610B3"
 
@@ -67,59 +85,121 @@ async function main() {
 
     // console.log("nounce", await EPoint.getNonce(sender, 0));
     const value = ethers.parseEther('0.01');
-    // console.log("initcode length:", initCode.length);
 
-    //construct for the approve
-    // const dummyActualGasNeed = ethers.parseEther('1');
-    // const dummyTokenApprove = IERC20Interface.encodeFunctionData("approve", [PAYMASTER_ADDRESS, dummyActualGasNeed]);
-    // console.log({dummyTokenApprove});
+    // ---------- callData ----------
+    let callData = AccountFacet.interface.encodeFunctionData("execute", [second_address, value, "0x", ZERO, "0x"]);
+
+    // Same transaction + approve the paymaster afterwards (execute calls dest first, then approveToken)
+    if (WITH_APPROVE) {
+        if (!PAYMASTER_ADDRESS || !PAYMASTER_TOKEN) throw new Error("WITH_APPROVE needs PAYMASTER and PAYMASTER_TOKEN in .env");
+        const approveData = IERC20Interface.encodeFunctionData("approve", [PAYMASTER_ADDRESS, ethers.MaxUint256]);
+        callData = AccountFacet.interface.encodeFunctionData("execute", [
+            second_address, value, "0x",                 // the real action (here: send 0.01 BNB)
+            PAYMASTER_TOKEN, approveData,    // + approve the paymaster for future GAS_ONLY ops
+        ]);
+        console.log(`Adding approve(${PAYMASTER_ADDRESS}, max) on ${PAYMASTER_TOKEN} to this op`);
+    }
+    // const ERC20data = IERC20Interface.encodeFunctionData("transfer", [second_address, 500000000]);
+    // callData = AccountFacet.interface.encodeFunctionData("execute", [ERC20_contract, 0, ERC20data, ZERO, "0x"]);
+
+    // ---------- paymaster parameters ----------
+    let paymaster, pmData;
+    if (USE_PAYMASTER) {
+        if (!PAYMASTER_ADDRESS) throw new Error("Set PAYMASTER in .env");
+        paymaster = await hre.ethers.getContractAt("SafeHodlPaymaster", PAYMASTER_ADDRESS);
+        const [pmSigner] = await hre.ethers.getSigners();
+        if ((await paymaster.owner()).toLowerCase() !== pmSigner.address.toLowerCase())
+            throw new Error(`Signer ${pmSigner.address} is not the paymaster owner; it cannot sign paymasterAndData`);
+
+        const mode = APPROVE_PAYMASTER ? MODE.FREE : Number(process.env.PAYMASTER_MODE ?? MODE.GAS_ONLY);
+        const token = PAYMASTER_TOKEN || ZERO; // default: Beldex token on BSC testnet
+        let exchangeRate = 0n, fee = 0n;
+
+        if (mode !== MODE.FREE || APPROVE_PAYMASTER) {
+            if (token === ZERO) throw new Error("Set PAYMASTER_TOKEN");
+            const erc20 = await hre.ethers.getContractAt("@openzeppelin/contracts/token/ERC20/extensions/IERC20Metadata.sol:IERC20Metadata", token);
+            const decimals = await erc20.decimals();
+            // exchangeRate = token units per 1e18 wei (1 BNB) (example: 600 tokens per 1 BNB = 600 * 10^decimals) (in future the paymaster server can fetch the rate from a DEX)
+            exchangeRate = ethers.parseUnits(process.env.PAYMASTER_RATE || "1", decimals);
+            fee = BigInt(process.env.PAYMASTER_FEE || "0");
+
+            if (APPROVE_PAYMASTER) {
+                // Approve once, sponsored for free. Later ops can then pay in tokens.
+                const approveData = IERC20Interface.encodeFunctionData("approve", [PAYMASTER_ADDRESS, ethers.MaxUint256]);
+                callData = AccountFacet.interface.encodeFunctionData("execute", [token, 0, approveData, ZERO, "0x"]);
+            } else {
+                if (exchangeRate === 0n) throw new Error("Set PAYMASTER_RATE (tokens per 1 BNB)");
+                const allowance = await erc20.allowance(sender, PAYMASTER_ADDRESS);
+                const bal = await erc20.balanceOf(sender);
+                console.log({ tokenBalance: bal.toString(), allowanceToPaymaster: allowance.toString() });
+                if (allowance === 0n && WITH_APPROVE)
+                    throw new Error("This op's own approve runs too late for a token-paid op. Use PAYMASTER_MODE=2 (FREE) or drop USE_PAYMASTER so the wallet pays in BNB.");
+                if (allowance === 0n)
+                    console.warn("WARNING: wallet has not approved the paymaster. Run once with APPROVE_PAYMASTER=1 first (the approve must be in an EARLIER op).");
+            }
+        }
+        const validUntil = Math.floor(Date.now() / 1000) + 15 * 60; // signature valid for 15 minutes
+        pmData = { token, mode, validUntil, fee, exchangeRate };
+        console.log({ paymasterData: { ...pmData, fee: fee.toString(), exchangeRate: exchangeRate.toString() } });
+    }
+
+    // Builds paymasterAndData = paymaster | token | mode | validUntil | fee | exchangeRate | ownerSignature
+    // The signature covers the gas fields, so this must be re-run whenever gas values change.
+    async function signPaymaster(op) {
+        const [pmSigner] = await hre.ethers.getSigners();
+        const hash = await paymaster.getHash(op, { ...pmData, signature: "0x" });
+        const signature = await pmSigner.signMessage(ethers.getBytes(hash)); // = toEthSignedMessageHash on-chain
+        return ethers.solidityPacked(
+            ["address", "address", "uint8", "uint48", "uint256", "uint256", "bytes"],
+            [PAYMASTER_ADDRESS, pmData.token, pmData.mode, pmData.validUntil, pmData.fee, pmData.exchangeRate, signature]
+        );
+    }
+
+    // ---------- fees first (the paymaster signature covers them) ----------
+    const feeData = await ethers.provider.getFeeData();
+    console.log({ feeData });
 
     const userOp = {
         sender,
-        nonce: "0x" + (await EPoint.getNonce(sender, 0)).toString(16),
+        nonce: toHex(await EPoint.getNonce(sender, 0)),
         initCode,
-        // callData: AccountFacet.interface.encodeFunctionData("execute",[ERC20_contract, 0, ERC20data, "0x0000000000000000000000000000000000000000", "0x"]),
-        // callData:AccountFacet.interface.encodeFunctionData("execute",[second_address, value, "0x", ERC20_contract, dummyTokenApprove]),
-        callData: AccountFacet.interface.encodeFunctionData("execute", [second_address, value, "0x", "0x0000000000000000000000000000000000000000", "0x"]),
-        // paymasterAndData: PAYMASTER_ADDRESS + "F756Dd3123b69795d43cB6b58556b3c6786eAc13010000671a219600000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000013b5e557e4601a264c654f3f0235ed381fc08b5ffea980e403bc807e27433586b0eb1abe122723125fc4d62ef605943f53a0c87893af3cfd6d33c3924cb0a4328ab0da981c", // we're not using a paymaster, for now
+        callData,
         paymasterAndData: "0x",
-        signature: "0x643b8c4c46aaaf54fce00b774621525d0ea6402f8a4d344c2d2fc196b32b26098cbfccc3d902a21f601349d5956c34b02d3845d101edaea23c6080ec0287ea2300000000000000000000000000000000000000000000000000000000000000a000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000160000000000000000000000000000000000000000000000000000000000000002549960de5880e8c687434170f6476605b8fe4aeb9a28632c7995cf3ba831d97631d0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000247b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a22000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000037222c226f726967696e223a22687474703a2f2f6c6f63616c686f73743a35313733222c2263726f73734f726967696e223a66616c73657d000000000000000000", // we're not validating a signature, for now
+        // placeholder passkey signature, only used for gas estimation; the real one is made over userOpHash below
+        signature: "0x643b8c4c46aaaf54fce00b774621525d0ea6402f8a4d344c2d2fc196b32b26098cbfccc3d902a21f601349d5956c34b02d3845d101edaea23c6080ec0287ea2300000000000000000000000000000000000000000000000000000000000000a000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000160000000000000000000000000000000000000000000000000000000000000002549960de5880e8c687434170f6476605b8fe4aeb9a28632c7995cf3ba831d97631d0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000247b2274797065223a22776562617574686e2e676574222c226368616c6c656e6765223a22000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000037222c226f726967696e223a22687474703a2f2f6c6f63616c686f73743a35313733222c2263726f73734f726967696e223a66616c73657d000000000000000000",
+        // generous placeholders for the estimation round
+        callGasLimit: toHex(500000),
+        verificationGasLimit: toHex(3000000),
+        preVerificationGas: toHex(100000),
+        maxFeePerGas: toHex(feeData.maxFeePerGas),
+        maxPriorityFeePerGas: toHex(feeData.maxPriorityFeePerGas),
+    };
+
+    // Estimate with a VALID paymaster signature, so the token pre-charge is included in the estimate
+    if (USE_PAYMASTER) userOp.paymasterAndData = await signPaymaster(userOp);
+
+    const est = await ethers.provider.send("eth_estimateUserOperationGas", [userOp, process.env.ENTRYPOINT]);
+    userOp.preVerificationGas = toHex(est.preVerificationGas);
+    // +20% headroom on validation (passkey check + paymaster transferFrom)
+    userOp.verificationGasLimit = toHex((BigInt(est.verificationGasLimit) * 120n) / 100n);
+    userOp.callGasLimit = toHex(est.callGasLimit);
+
+    // Gas fields changed -> re-sign paymasterAndData with the final values
+    if (USE_PAYMASTER) userOp.paymasterAndData = await signPaymaster(userOp);
+
+    // Max the EntryPoint locks up front. Verification counts x3 when a paymaster is used.
+    const mul = USE_PAYMASTER ? 3n : 1n;
+    const prefund = BigInt(userOp.maxFeePerGas) *
+        (BigInt(userOp.callGasLimit) + BigInt(userOp.verificationGasLimit) * mul + BigInt(userOp.preVerificationGas));
+    console.log(`Prefund: ${ethers.formatEther(prefund)} BNB ${USE_PAYMASTER ? "(from the paymaster deposit)" : "(from the wallet)"}`);
+    if (USE_PAYMASTER) {
+        const pmDeposit = await EPoint.balanceOf(PAYMASTER_ADDRESS);
+        if (pmDeposit < prefund) console.warn(`WARNING: paymaster deposit ${ethers.formatEther(pmDeposit)} < prefund (AA31). Run addPaymasterDeposit.js`);
     }
 
-    const { preVerificationGas, verificationGasLimit, callGasLimit, maxPriorityFeePerGas, maxFeePerGas } =
-        await ethers.provider.send("eth_estimateUserOperationGas", [
-            userOp,
-            process.env.ENTRYPOINT,
-        ]);
-
-    userOp.preVerificationGas = preVerificationGas;
-    userOp.verificationGasLimit = verificationGasLimit;
-    userOp.callGasLimit = callGasLimit;
-
-    // console.log("maxFeePerGas        :", Number(maxFeePerGas));
-    // console.log("maxPriorityFeePerGas:", Number(maxPriorityFeePerGas));
-
-    var getFeeData = await ethers.provider.getFeeData();
-    console.log({getFeeData});
-    // const userOpProvider = new ethers.JsonRpcProvider(process.env.RPC_URL);
-    // var getFeeData2 = await userOpProvider.getFeeData();
-    // console.log({getFeeData2});
-
-    userOp.maxFeePerGas = "0x" + getFeeData.maxFeePerGas.toString(16);
-
-    // const skandha_maxPriorityFeePerGas = await ethers.provider.send(
-    //     "safehodl_getGasPrice"
-    // );
-    // console.log("safehodl gas price:", Number(skandha_maxPriorityFeePerGas.maxPriorityFeePerGas));
-    // userOp.maxPriorityFeePerGas = skandha_maxPriorityFeePerGas.maxPriorityFeePerGas;
-    userOp.maxPriorityFeePerGas = "0x" + getFeeData.maxPriorityFeePerGas.toString(16);
-    
-    const prefund = userOp.maxFeePerGas * (callGasLimit + verificationGasLimit + preVerificationGas);
-
-    console.log("Prefund:", Number(prefund));
-
+    // The passkey must sign THIS hash (it covers paymasterAndData), then put the result in data.json "signature"
     const userOpHash = await EPoint.getUserOpHash(userOp);
-    console.log({userOp});
+    console.log({ userOp });
     console.log({ userOpHash });
 
     const jsonString = JSON.stringify(userOp, null, 2); // Pretty print with 2 spaces
